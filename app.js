@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '0.24.0';   // keep in step with VERSION in sw.js
+  const APP_VERSION = '0.24.1';   // keep in step with VERSION in sw.js
   const LB_PER_KG = 2.20462262185;
   const WEEKDAYS = [[1, 'Monday'], [2, 'Tuesday'], [3, 'Wednesday'], [4, 'Thursday'], [5, 'Friday'], [6, 'Saturday'], [0, 'Sunday']];
   const GROUP_NAMES = { chest: 'Chest', back: 'Back', shoulders: 'Shoulders', legs: 'Legs', arms: 'Arms', core: 'Core', other: 'Other' };
@@ -134,9 +134,19 @@
   async function withThemeTransition(update, origin) {
     const root = document.documentElement;
     if (reduceMotion.matches) return update();
+    const meta = $('meta[name="theme-color"]');
+    const from = meta.getAttribute('content');
+    // The new theme sets the status bar colour at once; put the old one back and let animateBar move it.
+    const swapBar = async () => {
+      await update();
+      const to = meta.getAttribute('content');
+      meta.setAttribute('content', from);
+      return to;
+    };
     if (!document.startViewTransition) {
       root.classList.add('theme-fade');
-      await update();
+      const to = await swapBar();
+      animateBar(from, to, (p) => p, 400);             // a plain fade, like the page
       setTimeout(() => root.classList.remove('theme-fade'), 450);
       return undefined;
     }
@@ -146,9 +156,64 @@
     root.style.setProperty('--vt-x', `${x}px`);
     root.style.setProperty('--vt-y', `${y}px`);
     root.style.setProperty('--vt-r', `${Math.ceil(r)}px`);
-    const vt = document.startViewTransition(() => update());
+    let to = null;
+    const vt = document.startViewTransition(async () => { to = await swapBar(); });
+    try { await vt.updateCallbackDone; } catch (_) { /* the update failed; its error shows elsewhere */ }
+    let animating = true;
+    try { await vt.ready; } catch (_) { animating = false; }   // skipped: no circle to follow
+    if (to && !animating) { barRun++; meta.setAttribute('content', to); }
+    if (to && animating) {
+      // The status bar sits just above the page. It turns as the circle sweeps across the
+      // top edge: none of it until the circle reaches the top, all of it once the edge is covered.
+      const W = window.innerWidth;
+      const covered = (radius) => {
+        if (radius <= y) return 0;
+        const half = Math.sqrt(radius * radius - y * y);
+        return Math.max(0, Math.min(W, x + half) - Math.max(0, x - half)) / W;
+      };
+      animateBar(from, to, (p) => covered(12 + (r - 12) * REVEAL_EASE(p)), 480);
+    }
     try { await vt.finished; } catch (_) { /* skipped */ }
     return undefined;
+  }
+
+  /** Same curve as the theme-reveal animation in styles.css: cubic-bezier(0.4, 0.1, 0.75, 0.75). */
+  const REVEAL_EASE = (() => {
+    const [x1, y1, x2, y2] = [0.4, 0.1, 0.75, 0.75];
+    const at = (a, b, t) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3;
+    return (p) => {
+      let lo = 0;
+      let hi = 1;
+      for (let i = 0; i < 24; i++) { const mid = (lo + hi) / 2; if (at(x1, x2, mid) < p) lo = mid; else hi = mid; }
+      return at(y1, y2, (lo + hi) / 2);
+    };
+  })();
+
+  /**
+   * Moves the status bar colour from `from` to `to` over `ms`. share(p) says how much of
+   * the bar should have the new colour at progress p (0 to 1); the colour is that mix.
+   */
+  let barRun = 0;
+  function animateBar(from, to, share, ms) {
+    const meta = $('meta[name="theme-color"]');
+    const rgb = (h) => (/^#[0-9a-f]{6}$/i.test(h) ? [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)) : null);
+    const a = rgb(from);
+    const b = rgb(to);
+    const run = ++barRun;
+    if (!a || !b) { meta.setAttribute('content', to); return; }
+    const t0 = performance.now();
+    let last = '';
+    const frame = (now) => {
+      if (run !== barRun) return;                     // a newer change took over
+      const p = Math.min(1, (now - t0) / ms);
+      const f = p >= 1 ? 1 : Math.max(0, Math.min(1, share(p)));
+      const hex = `#${a.map((v, i) => Math.round(v + (b[i] - v) * f).toString(16).padStart(2, '0')).join('')}`;
+      if (hex !== last) { meta.setAttribute('content', hex); last = hex; }
+      if (p < 1) requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+    // Frames can be skipped (a busy phone, the app hidden): the bar always ends on the new colour.
+    setTimeout(() => { if (run === barRun) { barRun++; meta.setAttribute('content', to); } }, ms + 80);
   }
 
   darkQuery.addEventListener('change', () => {
