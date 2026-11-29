@@ -2,10 +2,12 @@
  * storage.js
  *
  * The only file that knows how data is persisted. Everything else in the app
- * talks to the `Store` object below, and every Store method returns a Promise,
- * so a sync backend (a server, IndexedDB, etc.) can replace localStorage later
- * without touching the rest of the app: write a new backend with the same
- * load()/save() shape and pass it to Store.init().
+ * talks to the `Store` object below, and every Store method returns a Promise.
+ * Data lives in IndexedDB, one record per workout, exercise, PR and weigh-in
+ * (older versions used one localStorage key; it is copied over once and kept
+ * as a backup). A sync backend can replace it later without touching the rest
+ * of the app: write a backend with the same load()/save() shape (plus peek()
+ * and watch() for other copies) and pass it to Store.init().
  *
  * Units: every weight is stored in kilograms at full precision. Conversion to
  * pounds happens only for display and input, outside this file.
@@ -85,6 +87,161 @@
         }
       },
     };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Backend: IndexedDB (the default from 0.24)                          */
+  /* Each workout, exercise, PR and weigh-in is its own record, so a     */
+  /* save only writes the records that changed instead of the whole      */
+  /* history, and there is no 5 MB ceiling. Settings and the order of    */
+  /* each list live in one "meta" record. "rev" changes on every save,   */
+  /* which is how another copy of the app notices new data.              */
+  /* ------------------------------------------------------------------ */
+
+  const LISTS = ['exercises', 'sessionTypes', 'sessions', 'milestones', 'bodyweights'];
+
+  function createIdbBackend({ name = 'hercules', legacyKey = STORAGE_KEY, idb = global.indexedDB, local = global.localStorage } = {}) {
+    let conn = null;
+    let rev = null;                                  // the rev we last loaded or saved
+    let prints = null;                               // list -> Map(id -> JSON), what is saved now
+    let metaPrint = '';
+    const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(`${name}-data`) : null;
+
+    const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const done = (tx) => new Promise((res, rej) => {
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+      tx.onabort = () => rej(tx.error || new Error('Saving was cancelled.'));
+    });
+    function open() {
+      if (!conn) {
+        conn = new Promise((res, rej) => {
+          const r = idb.open(name, 1);
+          r.onupgradeneeded = () => {
+            const d = r.result;
+            for (const s of LISTS) if (!d.objectStoreNames.contains(s)) d.createObjectStore(s, { keyPath: 'id' });
+            if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta');
+          };
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+          r.onblocked = () => rej(new Error('The app is open in an older version somewhere else. Close it and reload.'));
+        });
+        conn.catch(() => { conn = null; });
+      }
+      return conn;
+    }
+
+    /** Remembers what is saved, record by record, so the next save can skip unchanged ones. */
+    function remember(data) {
+      prints = {};
+      for (const s of LISTS) prints[s] = new Map((data[s] || []).map((r) => [r.id, JSON.stringify(r)]));
+    }
+
+    async function readAll() {
+      const d = await open();
+      const tx = d.transaction([...LISTS, 'meta'], 'readonly');
+      const metaP = req(tx.objectStore('meta').get('main'));
+      const revP = req(tx.objectStore('meta').get('rev'));
+      const lists = await Promise.all(LISTS.map((s) => req(tx.objectStore(s).getAll())));
+      const meta = await metaP;
+      const savedRev = await revP;
+      if (!meta) return null;
+      const data = { schemaVersion: meta.schemaVersion, settings: meta.settings, migrations: meta.migrations };
+      LISTS.forEach((s, i) => {
+        // Records come back sorted by id; put them back in the order they were saved.
+        const byId = new Map(lists[i].map((r) => [r.id, r]));
+        const ordered = (meta.order[s] || []).map((id) => byId.get(id)).filter(Boolean);
+        const seen = new Set(meta.order[s] || []);
+        data[s] = ordered.concat(lists[i].filter((r) => !seen.has(r.id)));
+      });
+      rev = savedRev || null;
+      remember(data);
+      metaPrint = JSON.stringify(meta);
+      return data;
+    }
+
+    const backend = {
+      kind: 'indexeddb',
+
+      async load() {
+        const data = await readAll();
+        if (data) return data;
+        // First start on IndexedDB: copy the data saved by older versions, and keep that copy as a backup.
+        const raw = local && local.getItem(legacyKey);
+        if (raw == null) return null;
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (_) {
+          const backupKey = `${legacyKey}.unreadable.${Date.now()}`;
+          try { local.setItem(backupKey, raw); } catch (__) { /* storage full */ }
+          throw new StoreError(`Saved data could not be read. A copy was kept under "${backupKey}".`, 'unreadable');
+        }
+        const moved = normalise(parsed);
+        await backend.save(moved);
+        try {
+          local.setItem(`${legacyKey}.before-indexeddb`, raw);
+          local.removeItem(legacyKey);
+        } catch (_) { /* the copy in IndexedDB is what counts now */ }
+        return moved;
+      },
+
+      async save(next) {
+        const d = await open();
+        const tx = d.transaction([...LISTS, 'meta'], 'readwrite');
+        const fresh = {};
+        try {
+          for (const s of LISTS) {
+            const os = tx.objectStore(s);
+            const before = (prints && prints[s]) || new Map();
+            const now = new Map();
+            for (const r of next[s] || []) {
+              const json = JSON.stringify(r);
+              now.set(r.id, json);
+              if (before.get(r.id) !== json) os.put(r);
+            }
+            for (const id of before.keys()) if (!now.has(id)) os.delete(id);
+            fresh[s] = now;
+          }
+          const meta = {
+            schemaVersion: next.schemaVersion,
+            settings: next.settings,
+            migrations: next.migrations,
+            order: Object.fromEntries(LISTS.map((s) => [s, (next[s] || []).map((r) => r.id)])),
+          };
+          const mp = JSON.stringify(meta);
+          if (mp !== metaPrint) tx.objectStore('meta').put(meta, 'main');
+          const newRev = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+          tx.objectStore('meta').put(newRev, 'rev');
+          await done(tx);
+          prints = fresh;
+          metaPrint = mp;
+          rev = newRev;
+          if (channel) channel.postMessage(newRev);
+        } catch (err) {
+          try { tx.abort(); } catch (_) { /* already finished */ }
+          const full = err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''));
+          throw new StoreError(full
+            ? 'Could not save: the phone is out of space for this app. Export your data, then delete old sessions.'
+            : `Could not save: ${(err && err.message) || 'unknown error'}`, full ? 'quota' : 'save');
+        }
+      },
+
+      /** The saved data if another copy saved since we last loaded or saved, else null. */
+      async peek() {
+        const d = await open();
+        const savedRev = await req(d.transaction('meta', 'readonly').objectStore('meta').get('rev'));
+        if (!savedRev || savedRev === rev) return null;
+        const data = await readAll();
+        return data ? normalise(data) : null;
+      },
+
+      /** Calls `fn` when another copy of the app (another tab or the home-screen app) saves. */
+      watch(fn) {
+        if (channel) channel.addEventListener('message', () => fn());
+      },
+    };
+    return backend;
   }
 
   /* ------------------------------------------------------------------ */
@@ -375,11 +532,33 @@
     StoreError,
     util: { dateKey, newId },
     createLocalBackend,
+    createIdbBackend,
+    /** 'indexeddb' or 'localstorage': where this copy keeps its data. */
+    get backendKind() { return backend ? (backend.kind || 'localstorage') : null; },
 
     /** Loads data (or creates an empty store). Call once before anything else. */
     async init(customBackend) {
-      backend = customBackend || createLocalBackend();
-      const loaded = await backend.load();
+      let loaded;
+      if (customBackend) {
+        backend = customBackend;
+        loaded = await backend.load();
+      } else {
+        // IndexedDB when the browser allows it; the older localStorage store otherwise.
+        try {
+          if (!global.indexedDB) throw new Error('no IndexedDB');
+          backend = createIdbBackend();
+          loaded = await backend.load();
+        } catch (err) {
+          if (err instanceof StoreError) throw err;      // data problems are reported, never papered over
+          // The data already moved to IndexedDB: starting empty here would look like it was lost.
+          let moved = false;
+          try { moved = global.localStorage.getItem(`${STORAGE_KEY}.before-indexeddb`) != null; } catch (_) { /* blocked */ }
+          if (moved) throw new StoreError(`The app's storage could not be opened (${err.message || err}).`, 'unavailable');
+          console.warn('IndexedDB unavailable, using localStorage:', err);
+          backend = createLocalBackend();
+          loaded = await backend.load();
+        }
+      }
       if (loaded) {
         db = normalise(loaded);
       } else {

@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '0.23.0';   // keep in step with VERSION in sw.js
+  const APP_VERSION = '0.24.0';   // keep in step with VERSION in sw.js
   const LB_PER_KG = 2.20462262185;
   const WEEKDAYS = [[1, 'Monday'], [2, 'Tuesday'], [3, 'Wednesday'], [4, 'Thursday'], [5, 'Friday'], [6, 'Saturday'], [0, 'Sunday']];
   const GROUP_NAMES = { chest: 'Chest', back: 'Back', shoulders: 'Shoulders', legs: 'Legs', arms: 'Arms', core: 'Core', other: 'Other' };
@@ -2883,8 +2883,10 @@
       ? `was ${esc(weightPlain(m.previous.weightKg))}`
       : `was ${prevAmount(m.previous)}`}</span></span>`;
 
-  function msRow(m) {
-    return `<div class="row">${ICON_DOT(m.type === 'reps')}
+  /** A PR row. The dot matches its chart: hollow for rep PRs on "All", filled on the Weight and Rep charts. */
+  const msRowFilled = (m) => msRow(m, true);
+  function msRow(m, filled = false) {
+    return `<div class="row">${ICON_DOT(filled !== true && m.type === 'reps')}
       <span class="row-label">${esc(exerciseName(m.exerciseId))}<small>${msLabel(m)} · ${esc(prettyDate(m.date))}</small></span>
       <span class="num-r">${esc(weightPlain(m.weightKg))} ${timesSign(m)} ${amountText(m)}
         <small>${m.type === 'weight' ? `was ${esc(weightPlain(m.previous.weightKg))}` : `was ${prevAmount(m.previous)}`}</small></span>
@@ -3107,7 +3109,7 @@
       </div>
       <div class="chart-detail" id="chart-detail"><span class="muted">Tap a dot to see the session.</span></div>
       <section class="group ms-list"><h2 class="group-title">${timed ? 'Time' : 'Rep'} PRs at ${esc(weightPlain(kg))}, newest first</h2>
-        ${ms.length ? `<div class="list">${ms.map(msRow).join('')}</div>` : `<p class="empty">No ${timed ? 'time' : 'rep'} PRs at this weight yet.</p>`}
+        ${ms.length ? `<div class="list">${ms.map(msRowFilled).join('')}</div>` : `<p class="empty">No ${timed ? 'time' : 'rep'} PRs at this weight yet.</p>`}
       </section>`;
   }
 
