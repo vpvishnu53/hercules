@@ -14,7 +14,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = '0.24.1';   // keep in step with VERSION in sw.js
+  const APP_VERSION = '0.25.0';   // keep in step with VERSION in sw.js
   const LB_PER_KG = 2.20462262185;
   const WEEKDAYS = [[1, 'Monday'], [2, 'Tuesday'], [3, 'Wednesday'], [4, 'Thursday'], [5, 'Friday'], [6, 'Saturday'], [0, 'Sunday']];
   const GROUP_NAMES = { chest: 'Chest', back: 'Back', shoulders: 'Shoulders', legs: 'Legs', arms: 'Arms', core: 'Core', other: 'Other' };
@@ -57,12 +57,14 @@
   };
 
   async function refresh() {
-    const [settings, exercises, sessionTypes] = await Promise.all([
+    const [settings, exercises, sessionTypes, backup, backupPending] = await Promise.all([
       Store.getSettings(),
       Store.listExercises({ includeArchived: true }),
       Store.listSessionTypes(),
+      Store.autoBackup.info().catch(() => null),
+      Store.autoBackup.pending().catch(() => 0),
     ]);
-    Object.assign(state, { settings, exercises, sessionTypes });
+    Object.assign(state, { settings, exercises, sessionTypes, backup, backupPending });
   }
 
   const exerciseById = (id) => state.exercises.find((e) => e.id === id);
@@ -1119,6 +1121,13 @@
     for (const id of new Set(exerciseIds)) {
       await Store.replaceExerciseMilestones(id, PRs.computeMilestones(sessions, id));
     }
+  }
+
+  /** Rechecks every saved PR against the current rules (after an import or restore). */
+  async function recomputeAllMilestones() {
+    const ids = (await Store.listSessions()).flatMap((s) => s.sets.map((x) => x.exerciseId))
+      .concat((await Store.listMilestones()).map((m) => m.exerciseId));
+    await recomputeMilestones(ids);
   }
 
   function clockText(session) {
@@ -2551,10 +2560,19 @@
       confirmLabel: 'Finish',
     });
     if (!ok) return;
+    const edited = !!s.reopenedFinishedAt;
     await Store.finishSession(s.id);
     timerStop();
     holdReset();
     Object.assign(state, { entry: null, dropDraft: null });
+    // Editing an old workout doesn't count toward the next auto-backup; a new one does.
+    if (!edited) {
+      try {
+        const made = await Store.autoBackup.noteFinished();
+        if (made) state.backupOffer = s.id;
+      } catch (err) { console.warn('Auto-backup failed:', err); }
+      await refresh();
+    }
     go(`#log/done/${encodeURIComponent(s.id)}`);
   };
 
@@ -2596,6 +2614,9 @@
             <span class="num-r">${plural(sets.length, 'set')}${d ? ` + ${d} drop` : ''}</span></div>`;
         }).join('')}
       </div>${drops ? `<p class="group-note">${plural(drops, 'drop set')} not counted as sets.</p>` : ''}</section>
+      ${state.backupOffer === id ? `<div class="notice backup-note">
+        <span><b>Backup updated.</b> The app keeps one copy of everything and replaces it every ${Store.autoBackup.EVERY} workouts. Save a file too, in case this phone or its browser data is lost.</span>
+        <button class="text-btn" data-action="backup-file">Save backup file</button></div>` : ''}
       <section class="group">
         <h2 class="group-title">Bodyweight (optional)</h2>
         <div class="page-pad" style="padding-top:0">
@@ -3312,12 +3333,15 @@
       <div class="list">
         <button class="row" data-action="export">
           <span class="row-label">Export data<small>Save everything as a JSON file</small></span>${ICON.chev}</button>
+        ${state.backup ? `<button class="row" data-action="backup-restore">
+          <span class="row-label">Restore auto-backup<small>${esc(backupText())}</small></span>${ICON.chev}</button>`
+          : `<div class="row"><span class="row-label">Auto-backup<small>Made when you finish your first workout</small></span></div>`}
         <button class="row" data-action="import">
           <span class="row-label">Import data<small>Replace everything here with a file you exported</small></span>${ICON.chev}</button>
         <button class="row" data-action="delete-all">
           <span class="row-label" style="color:var(--danger)">Delete all data<small>Every workout, PR, weigh-in, exercise and setting</small></span></button>
       </div>
-      <p class="group-note">Your data is stored in this browser on this device only. Export a copy now and then.</p>
+      <p class="group-note">Your data is stored in this browser on this device only. The auto-backup is replaced every ${Store.autoBackup.EVERY} workouts and lives in the same place, so it can undo a mistake but won’t survive the browser’s data being cleared. Export a file now and then.</p>
       <input type="file" id="import-file" accept="application/json,.json" data-change="import-file" hidden>
     </section>
 
@@ -3331,7 +3355,7 @@
   actions['delete-all'] = async () => {
     const ok = await confirmSheet({
       title: 'Delete all data?',
-      body: 'Every workout, PR, weigh-in, custom exercise, split and setting will be deleted from this phone. This cannot be undone. Export first if you might want it back.',
+      body: 'Every workout, PR, weigh-in, custom exercise, split and setting will be deleted from this phone. The auto-backup is kept, so Settings › Restore auto-backup can bring it back until new workouts replace it. Export first to be safe.',
       confirmLabel: 'Delete everything',
       danger: true,
     });
@@ -3382,21 +3406,78 @@
   actions['toggle-schedule'] = () => saveSettings({ schedule: { enabled: !state.settings.schedule.enabled } });
   changes['set-day'] = (el) => saveSettings({ schedule: { days: { [el.dataset.day]: el.value || null } } });
 
-  /* ---------- Export / import ---------- */
+  /* ---------- Export / import / auto-backup ---------- */
 
-  actions.export = async () => {
-    const data = await Store.exportData();
+  function downloadJson(data, name) {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `hercules-${Store.util.dateKey()}.json`;
+    a.download = name;
     document.body.append(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  actions.export = async () => {
+    const data = await Store.exportData();
+    downloadJson(data, `hercules-${Store.util.dateKey()}.json`);
     toast(`Exported ${plural(data.sessions.length, 'session')}`);
   };
+
+  function backupText() {
+    const b = state.backup;
+    const day = Store.util.dateKey(new Date(b.savedAt));
+    const left = Math.max(1, Store.autoBackup.EVERY - (state.backupPending || 0));
+    return `Saved ${day === todayKey() ? 'today' : prettyDate(day)} · ${plural(b.sessions, 'workout')} · next after ${plural(left, 'more workout')}`;
+  }
+
+  /** Hands the backup to the phone's share sheet (Drive, Files, ...), or downloads it where sharing files isn't possible. */
+  actions['backup-file'] = async () => {
+    const b = await Store.autoBackup.get();
+    if (!b) throw new Error('There is no backup yet.');
+    const name = `hercules-backup-${Store.util.dateKey(new Date(b.savedAt))}.json`;
+    let file = null;
+    try { file = new File([JSON.stringify(b.data, null, 2)], name, { type: 'application/json' }); } catch (_) { /* old browser */ }
+    if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file], title: 'Hercules backup' });
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;     // closed the share sheet
+      }
+    }
+    downloadJson(b.data, name);
+    toast('Backup file saved to Downloads');
+  };
+
+  actions['backup-restore'] = async () => {
+    const b = state.backup;
+    if (!b) return;
+    const ok = await confirmSheet({
+      title: 'Restore the auto-backup?',
+      body: `This replaces everything in the app with the backup from ${new Date(b.savedAt).toLocaleString()} (${plural(b.sessions, 'workout')}). Anything logged since then is lost unless you export it first.`,
+      confirmLabel: 'Restore',
+      danger: true,
+    });
+    if (!ok) return;
+    timerStop();
+    holdReset();
+    const res = await Store.autoBackup.restore();
+    await afterReplace();
+    toast(`Restored ${plural(res.sessions, 'session')}`);
+  };
+
+  /** After all data was replaced: recheck every PR, then redraw everything. */
+  async function afterReplace() {
+    await recomputeAllMilestones();
+    Object.assign(state, { entry: null, dropDraft: null, splitDraft: null, startPick: null, nextDismissed: {} });
+    await refresh();
+    applyTheme();
+    TABS.forEach((t) => stale.add(t));
+    await render();
+  }
 
   actions.import = () => $('#import-file').click();
 
@@ -3421,10 +3502,10 @@
       danger: true,
     });
     if (!ok) return;
+    timerStop();
+    holdReset();
     const res = await Store.importData(data);
-    await refresh();
-    applyTheme();
-    await render();
+    await afterReplace();
     toast(`Imported ${plural(res.sessions, 'session')}`);
   };
 
@@ -3608,10 +3689,12 @@
     // PR rules changed in 0.23 (reps only compared with reps, seconds with seconds, and
     // edits to old workouts update later PRs): recheck every saved PR once.
     if (state.settings.prRules !== 2) {
-      const ids = (await Store.listSessions()).flatMap((s) => s.sets.map((x) => x.exerciseId))
-        .concat((await Store.listMilestones()).map((m) => m.exerciseId));
-      await recomputeMilestones(ids);
+      await recomputeAllMilestones();
       state.settings = await Store.updateSettings({ prRules: 2 });
+    }
+    // Make the first auto-backup straight away for data from before auto-backups existed.
+    if (!state.backup && (await Store.listSessions()).some((s) => s.finishedAt)) {
+      try { state.backup = await Store.autoBackup.save(); } catch (err) { console.warn('Auto-backup failed:', err); }
     }
     applyTheme();
     await restoreClocks();

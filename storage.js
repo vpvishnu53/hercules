@@ -5,7 +5,8 @@
  * talks to the `Store` object below, and every Store method returns a Promise.
  * Data lives in IndexedDB, one record per workout, exercise, PR and weigh-in
  * (older versions used one localStorage key; it is copied over once and kept
- * as a backup). A sync backend can replace it later without touching the rest
+ * as a backup). One rolling auto-backup sits beside the data (Store.autoBackup).
+ * A sync backend can replace it later without touching the rest
  * of the app: write a backend with the same load()/save() shape (plus peek()
  * and watch() for other copies) and pass it to Store.init().
  *
@@ -72,6 +73,19 @@
             `Saved data could not be read. A copy was kept under "${backupKey}".`,
             'unreadable'
           );
+        }
+      },
+      /** Small side records (the auto-backup) kept apart from the main data. */
+      async getExtra(name) {
+        const raw = storage.getItem(`${key}.${name}`);
+        try { return raw == null ? null : JSON.parse(raw); } catch (_) { return null; }
+      },
+      async setExtra(name, value) {
+        try {
+          if (value == null) storage.removeItem(`${key}.${name}`);
+          else storage.setItem(`${key}.${name}`, JSON.stringify(value));
+        } catch (err) {
+          throw new StoreError('Could not save the backup: browser storage is full.', 'quota');
         }
       },
       async save(db) {
@@ -224,6 +238,29 @@
           throw new StoreError(full
             ? 'Could not save: the phone is out of space for this app. Export your data, then delete old sessions.'
             : `Could not save: ${(err && err.message) || 'unknown error'}`, full ? 'quota' : 'save');
+        }
+      },
+
+      /**
+       * Small side records (the auto-backup), kept in the meta store under their
+       * own key. Saving or wiping the main data never touches them.
+       */
+      async getExtra(key) {
+        const d = await open();
+        const v = await req(d.transaction('meta', 'readonly').objectStore('meta').get(`extra:${key}`));
+        return v === undefined ? null : v;
+      },
+      async setExtra(key, value) {
+        const d = await open();
+        const tx = d.transaction('meta', 'readwrite');
+        try {
+          if (value == null) tx.objectStore('meta').delete(`extra:${key}`);
+          else tx.objectStore('meta').put(value, `extra:${key}`);
+          await done(tx);
+        } catch (err) {
+          const full = err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''));
+          throw new StoreError(full ? 'Could not save the backup: the phone is out of space for this app.'
+            : `Could not save the backup: ${(err && err.message) || 'unknown error'}`, full ? 'quota' : 'save');
         }
       },
 
@@ -506,6 +543,11 @@
 
   const read = async (fn) => { ready(); return clone(fn(db)); };
 
+  // Side records go through the backend when it can keep them, else stay in memory (tests).
+  let extras = new Map();
+  const extraGet = async (k) => (backend.getExtra ? backend.getExtra(k) : clone(extras.get(k) ?? null));
+  const extraSet = async (k, v) => (backend.setExtra ? backend.setExtra(k, v) : void extras.set(k, clone(v)));
+
   const findSession = (d, id) => {
     const s = d.sessions.find((x) => x.id === id);
     assert(s, 'That session no longer exists.');
@@ -566,6 +608,7 @@
         await backend.save(db);
       }
       queue = Promise.resolve();
+      extras = new Map();
       return true;
     },
 
@@ -594,6 +637,55 @@
       },
       save(obj) {
         try { global.localStorage.setItem(`${STORAGE_KEY}.clocks`, JSON.stringify(obj)); } catch (_) { /* full or blocked */ }
+      },
+    },
+
+    /**
+     * One rolling copy of all data, kept beside it in the same storage and
+     * replaced every EVERY finished workouts, so it never grows. It survives
+     * Delete all and Import (it is how you undo them), but not the browser's
+     * data being cleared: that is what an exported file is for.
+     */
+    autoBackup: {
+      EVERY: 3,
+      /** { savedAt, sessions, data } or null. */
+      async get() {
+        ready();
+        const b = await extraGet('backup');
+        return b && b.data && Array.isArray(b.data.sessions) ? b : null;
+      },
+      /** Replaces the backup with the data as it is now. */
+      async save() {
+        const data = await Store.exportData();
+        const record = { savedAt: data.exportedAt, sessions: data.sessions.filter((s) => s.finishedAt).length, data };
+        const info = { savedAt: record.savedAt, sessions: record.sessions };
+        await extraSet('backup', record);
+        await extraSet('backup-info', info);
+        await extraSet('backup-count', 0);
+        return info;
+      },
+      /**
+       * Call after a new workout is finished. Saves a backup when there is none
+       * yet or this is the EVERY-th workout since the last one. Returns the new
+       * backup's summary, or null if none was due.
+       */
+      async noteFinished() {
+        ready();
+        const has = await Store.autoBackup.info();
+        const n = ((await extraGet('backup-count')) || 0) + 1;
+        if (!has || n >= Store.autoBackup.EVERY) return Store.autoBackup.save();
+        await extraSet('backup-count', n);
+        return null;
+      },
+      /** { savedAt, sessions } of the backup without reading the whole copy, or null. */
+      async info() { ready(); return extraGet('backup-info'); },
+      /** Workouts finished since the last backup. */
+      async pending() { ready(); return (await extraGet('backup-count')) || 0; },
+      /** Replaces all data with the backup. The backup itself is kept. */
+      async restore() {
+        const b = await Store.autoBackup.get();
+        assert(b, 'There is no backup to restore.');
+        return Store.importData(b.data);
       },
     },
 
